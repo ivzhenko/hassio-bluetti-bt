@@ -8,12 +8,13 @@ from unittest.mock import AsyncMock, Mock, patch
 from bluetti_bt_lib import FieldName
 from bluetti_bt_lib.enums import ChargingMode
 from homeassistant import components
+from homeassistant.const import EntityCategory
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 # The tests exercise the real HA entity and mock discovery, without loading
 # the USB and Supervisor integrations on the test runner.
 with patch.object(components, "bluetooth", create=True):
-    from custom_components.bluetti_bt import select
+    from custom_components.bluetti_bt import select, sensor
     from custom_components.bluetti_bt.const import DATA_COORDINATOR, DATA_LOCK, DOMAIN
     from custom_components.bluetti_bt.coordinator import PollingCoordinator
 
@@ -48,6 +49,18 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
         await select.async_setup_entry(self.hass, self.entry, entities.extend)
         return entities
 
+    async def test_charging_mode_is_a_control_with_a_legacy_sensor(self):
+        self.assertIsNone(self.entity.entity_category)
+        sensors = []
+        await sensor.async_setup_entry(self.hass, self.entry, sensors.extend)
+        mode_sensor, = [
+            item for item in sensors
+            if item.translation_key == FieldName.CTRL_CHARGING_MODE.value
+        ]
+        self.assertEqual(mode_sensor.unique_id, "bluetti_ctrl_charging_mode")
+        self.assertEqual(mode_sensor.entity_category, EntityCategory.DIAGNOSTIC)
+        self.assertTrue(mode_sensor.entity_registry_enabled_default)
+
     async def test_only_supported_modes_are_exposed(self):
         self.assertEqual(set(self.entity.options), {"STANDARD", "SILENT", "TURBO"})
         self.assertEqual(self.entity.current_option, "SILENT")
@@ -61,6 +74,7 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
     async def test_unencrypted_options_preserved(self):
         self.entry.data["use_encryption"] = False
         (entity,) = await self.setup_entities()
+        self.assertEqual(entity.entity_category, EntityCategory.CONFIG)
         self.assertEqual(entity.options, [mode.name for mode in ChargingMode])
 
     @patch.object(select.bluetooth, "async_ble_device_from_address", return_value=None)

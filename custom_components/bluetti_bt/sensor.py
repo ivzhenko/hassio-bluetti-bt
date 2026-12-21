@@ -14,6 +14,8 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from bluetti_bt_lib import build_device, FieldName, get_unit
 
+from bluetti_bt_lib.devices.ac180p import AC180P
+
 from . import device_info as dev_info, get_unique_id, FullDeviceConfig
 from .const import DATA_COORDINATOR, DOMAIN, MANUFACTURER
 from .coordinator import PollingCoordinator
@@ -59,7 +61,14 @@ async def async_setup_entry(
         unit = get_unit(field_name)
         device_class = get_device_class(field_name)
         state_class = get_state_class(field_name)
-        category = None if config.use_encryption else get_category(field_name)
+        if not config.use_encryption:
+            category = get_category(field_name)
+        elif isinstance(bluetti_device, AC180P) and field_name == FieldName.CTRL_CHARGING_MODE:
+            # Preserve the original sensor ID for automations. The select is
+            # now the primary entity for the same charging mode.
+            category = EntityCategory.DIAGNOSTIC
+        else:
+            category = None
 
         if unit is not None:
             sensors_to_add.append(

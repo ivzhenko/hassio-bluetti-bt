@@ -72,7 +72,8 @@ async def async_setup_entry(
         ):
             continue
 
-        category = get_category(FieldName(field.name))
+        # The encrypted allowlist above exposes only the AC180P mode control.
+        category = None if config.use_encryption else get_category(FieldName(field.name))
 
         entities.append(
             BluettiSelect(
