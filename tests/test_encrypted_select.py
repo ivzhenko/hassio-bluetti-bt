@@ -7,11 +7,15 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from bluetti_bt_lib import FieldName
 from bluetti_bt_lib.enums import ChargingMode
+from homeassistant import components
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
-from custom_components.bluetti_bt import select
-from custom_components.bluetti_bt.const import DATA_COORDINATOR, DATA_LOCK, DOMAIN
-from custom_components.bluetti_bt.coordinator import PollingCoordinator
+# The tests exercise the real HA entity and mock discovery, without loading
+# the USB and Supervisor integrations on the test runner.
+with patch.object(components, "bluetooth", create=True):
+    from custom_components.bluetti_bt import select
+    from custom_components.bluetti_bt.const import DATA_COORDINATOR, DATA_LOCK, DOMAIN
+    from custom_components.bluetti_bt.coordinator import PollingCoordinator
 
 
 class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
@@ -32,7 +36,7 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
                 "use_encryption": True,
             },
         )
-        self.entity, = await self.setup_entities()
+        (self.entity,) = await self.setup_entities()
         self.entity.hass = self.hass
         self.entity.async_write_ha_state = Mock()
         self.entity._handle_coordinator_update()
@@ -55,7 +59,7 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
 
     async def test_unencrypted_options_preserved(self):
         self.entry.data["use_encryption"] = False
-        entity, = await self.setup_entities()
+        (entity,) = await self.setup_entities()
         self.assertEqual(entity.options, [mode.name for mode in ChargingMode])
 
     @patch.object(select.bluetooth, "async_ble_device_from_address", return_value=None)
