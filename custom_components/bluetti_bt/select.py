@@ -1,11 +1,14 @@
-"""Bluetti BT switches."""
+"""Bluetti BT select entities."""
 
 from __future__ import annotations
 import asyncio
 import logging
 import async_timeout
-from bleak import BleakScanner
+from bleak import BleakClient, BleakScanner
+from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+from homeassistant.components import bluetooth
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -16,7 +19,14 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
 )
 
-from bluetti_bt_lib import build_device, BluettiDevice, DeviceWriter, FieldName
+from bluetti_bt_lib import (
+    BluettiDevice,
+    DeviceWriter,
+    DeviceWriterConfig,
+    FieldName,
+    build_device,
+)
+from bluetti_bt_lib.devices.ac180p import AC180P
 from bluetti_bt_lib.fields import SelectField
 
 from .types import FullDeviceConfig, get_category
@@ -32,6 +42,9 @@ async def async_setup_entry(
     """Setup select entities."""
 
     config = FullDeviceConfig.from_dict(entry.data)
+    if config is None:
+        return
+
     coordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
     lock = hass.data[DOMAIN][entry.entry_id][DATA_LOCK]
 
@@ -39,11 +52,7 @@ async def async_setup_entry(
         f"{__name__}.{mac_loggable(config.address).replace(':', '_')}"
     )
 
-    if config.use_encryption is True:
-        logger.info("Controls are disabled on encrypted devices")
-        return None
-
-    if config is None or not isinstance(coordinator, PollingCoordinator):
+    if not isinstance(coordinator, PollingCoordinator):
         logger.error("No coordinator found")
         return None
 
@@ -51,15 +60,21 @@ async def async_setup_entry(
     logger.info("Creating selects for device with address %s", config.address)
     device_info = dev_info(entry)
 
-    # Add switches
     bluetti_device = build_device(config.name)
+    if bluetti_device is None:
+        return
 
-    switches_to_add = []
-    switch_fields = bluetti_device.get_select_fields()
-    for field in switch_fields:
+    entities = []
+    for field in bluetti_device.get_select_fields():
+        if config.use_encryption and not (
+            isinstance(bluetti_device, AC180P)
+            and field.name == FieldName.CTRL_CHARGING_MODE.value
+        ):
+            continue
+
         category = get_category(FieldName(field.name))
 
-        switches_to_add.append(
+        entities.append(
             BluettiSelect(
                 bluetti_device,
                 config.address,
@@ -67,16 +82,17 @@ async def async_setup_entry(
                 device_info,
                 field,
                 lock,
+                use_encryption=config.use_encryption,
                 category=category,
                 logger=logger,
             )
         )
 
-    async_add_entities(switches_to_add)
+    async_add_entities(entities)
 
 
 class BluettiSelect(CoordinatorEntity, SelectEntity):
-    """Bluetti universal switch."""
+    """Select a device setting."""
 
     def __init__(
         self,
@@ -88,6 +104,7 @@ class BluettiSelect(CoordinatorEntity, SelectEntity):
         lock: asyncio.Lock,
         category: EntityCategory | None = None,
         logger: logging.Logger = logging.getLogger(),
+        use_encryption: bool = False,
     ):
         """Init entity."""
         super().__init__(coordinator)
@@ -101,7 +118,9 @@ class BluettiSelect(CoordinatorEntity, SelectEntity):
         self._response_key = field.name
         self._unavailable_counter = 5
         self._lock = lock
-        self._attr_options = [e.name for e in field.e]
+        self._use_encryption = use_encryption
+        choices = AC180P.SUPPORTED_CHARGING_MODES if use_encryption else field.e
+        self._attr_options = [choice.name for choice in choices]
 
         self._attr_has_entity_name = True
         self._attr_device_info = device_info
@@ -116,14 +135,14 @@ class BluettiSelect(CoordinatorEntity, SelectEntity):
         return self._attr_available
 
     def _set_available(self):
-        """Set switch as available."""
+        """Set select as available."""
         self._attr_available = True
         self._unavailable_counter = 0
         self._attr_extra_state_attributes = {}
         self.async_write_ha_state()
 
     def _set_unavailable(self, cause: str = "Unknown"):
-        """Set switch as unavailable."""
+        """Set select as unavailable."""
         self._unavailable_counter += 1
 
         self._attr_extra_state_attributes = {
@@ -172,9 +191,12 @@ class BluettiSelect(CoordinatorEntity, SelectEntity):
             self._set_unavailable("Invalid data type")
             return
 
+        if response_data.name not in self._attr_options:
+            self._set_unavailable("Unsupported option")
+            return
+
+        self._attr_current_option = response_data.name
         self._set_available()
-        self.current_option = response_data.name
-        self.async_write_ha_state()
 
     async def async_select_option(self, option: str):
         """Set the entity to value."""
@@ -184,7 +206,40 @@ class BluettiSelect(CoordinatorEntity, SelectEntity):
             mac_loggable(self._address),
             option,
         )
+        if self._use_encryption:
+            await self._async_set_charging_mode(option)
+            return
+
         await self.write_to_device(option)
+
+    async def _async_set_charging_mode(self, option: str) -> None:
+        """Publish the new option only after the station confirms its value."""
+        if option not in self._attr_options:
+            raise ServiceValidationError(f"Unsupported charging mode: {option}")
+
+        # Serialize the entire connection with polling. DeviceWriter owns its
+        # own internal lock, so it must not acquire this same lock again.
+        async with self._lock:
+            device = bluetooth.async_ble_device_from_address(
+                self.hass, self._address, connectable=True
+            )
+            if device is None:
+                raise HomeAssistantError("AC180P is not reachable over Bluetooth")
+
+            try:
+                writer = DeviceWriter(
+                    BleakClient(device),
+                    self._bluetti_device,
+                    config=DeviceWriterConfig(use_encryption=True),
+                )
+                await writer.write(self._field.name, option)
+            except (BleakError, OSError, ValueError, RuntimeError) as err:
+                raise HomeAssistantError(
+                    f"Could not verify AC180P charging mode {option}: {err}"
+                ) from err
+
+            self._attr_current_option = option
+            self._set_available()
 
     async def write_to_device(self, state: str):
         """Write to device."""
