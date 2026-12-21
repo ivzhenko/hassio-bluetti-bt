@@ -14,7 +14,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 # The tests exercise the real HA entity and mock discovery, without loading
 # the USB and Supervisor integrations on the test runner.
 with patch.object(components, "bluetooth", create=True):
-    from custom_components.bluetti_bt import select, sensor
+    from custom_components.bluetti_bt import binary_sensor, encrypted_write, select, sensor, switch
     from custom_components.bluetti_bt.const import DATA_COORDINATOR, DATA_LOCK, DOMAIN
     from custom_components.bluetti_bt.coordinator import PollingCoordinator
 
@@ -23,7 +23,9 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.lock = asyncio.Lock()
         self.coordinator = Mock(spec=PollingCoordinator)
-        self.coordinator.config = SimpleNamespace(name="AC180P", max_retries=3)
+        self.coordinator.config = SimpleNamespace(
+            name="AC180P", max_retries=3, address="00:11:22:33:44:55", use_encryption=True
+        )
         self.coordinator.data = {FieldName.CTRL_CHARGING_MODE.value: ChargingMode.SILENT}
         self.hass = SimpleNamespace(
             data={DOMAIN: {"test": {DATA_COORDINATOR: self.coordinator, DATA_LOCK: self.lock}}}
@@ -77,16 +79,16 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entity.entity_category, EntityCategory.CONFIG)
         self.assertEqual(entity.options, [mode.name for mode in ChargingMode])
 
-    @patch.object(select.bluetooth, "async_ble_device_from_address", return_value=None)
+    @patch.object(encrypted_write.bluetooth, "async_ble_device_from_address", return_value=None)
     async def test_unreachable_device(self, lookup):
         with self.assertRaises(HomeAssistantError):
             await self.entity.async_select_option("STANDARD")
         self.assertFalse(self.lock.locked())
         self.assertEqual(self.entity.current_option, "SILENT")
 
-    @patch.object(select.bluetooth, "async_ble_device_from_address")
-    @patch.object(select, "establish_connection", new_callable=AsyncMock)
-    @patch.object(select, "DeviceWriter")
+    @patch.object(encrypted_write.bluetooth, "async_ble_device_from_address")
+    @patch.object(encrypted_write, "establish_connection", new_callable=AsyncMock)
+    @patch.object(encrypted_write, "DeviceWriter")
     async def test_publish_only_verified_state(self, writer, connect, lookup):
         async def verify(field, option):
             self.assertTrue(self.lock.locked())
@@ -102,9 +104,9 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.entity.current_option, "STANDARD")
         self.entity.async_write_ha_state.assert_called_once()
 
-    @patch.object(select.bluetooth, "async_ble_device_from_address")
-    @patch.object(select, "establish_connection", new_callable=AsyncMock)
-    @patch.object(select, "DeviceWriter")
+    @patch.object(encrypted_write.bluetooth, "async_ble_device_from_address")
+    @patch.object(encrypted_write, "establish_connection", new_callable=AsyncMock)
+    @patch.object(encrypted_write, "DeviceWriter")
     async def test_failed_verification_preserves_state(self, writer, connect, lookup):
         for error in (ValueError("Invalid echo"), TimeoutError()):
             writer.return_value.write = AsyncMock(side_effect=error)
@@ -114,9 +116,9 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.entity.current_option, "SILENT")
             self.entity.async_write_ha_state.assert_not_called()
 
-    @patch.object(select.bluetooth, "async_ble_device_from_address")
-    @patch.object(select, "establish_connection", new_callable=AsyncMock)
-    @patch.object(select.DeviceWriter, "write", autospec=True)
+    @patch.object(encrypted_write.bluetooth, "async_ble_device_from_address")
+    @patch.object(encrypted_write, "establish_connection", new_callable=AsyncMock)
+    @patch.object(encrypted_write.DeviceWriter, "write", autospec=True)
     async def test_writer_uses_connected_client(self, write, connect, lookup):
         client = Mock(is_connected=True, address=self.entry.data["address"])
         client.disconnect = AsyncMock()
@@ -130,13 +132,64 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
         self.assertIs(write.await_args.args[0].client, client)
         client.disconnect.assert_awaited_once()
 
-    @patch.object(select.bluetooth, "async_ble_device_from_address")
-    @patch.object(select, "establish_connection", new_callable=AsyncMock)
-    @patch.object(select, "DeviceWriter")
+    @patch.object(encrypted_write.bluetooth, "async_ble_device_from_address")
+    @patch.object(encrypted_write, "establish_connection", new_callable=AsyncMock)
+    @patch.object(encrypted_write, "DeviceWriter")
     async def test_disconnect_before_writer_creation(self, writer, connect, lookup):
         connect.return_value.is_connected = False
         with self.assertRaises(HomeAssistantError):
             await self.entity.async_select_option("STANDARD")
         writer.assert_not_called()
         self.assertEqual(self.entity.current_option, "SILENT")
+        self.assertFalse(self.lock.locked())
+
+    async def output_switches(self):
+        entities = []
+        await switch.async_setup_entry(self.hass, self.entry, entities.extend)
+        for entity in entities:
+            entity.hass = self.hass
+            entity.async_write_ha_state = Mock()
+        return {entity.translation_key: entity for entity in entities}
+
+    async def test_only_ac_and_dc_are_switches(self):
+        outputs = await self.output_switches()
+        self.assertEqual(set(outputs), {FieldName.CTRL_AC.value, FieldName.CTRL_DC.value})
+        self.assertTrue(all(item.entity_category is None for item in outputs.values()))
+        sensors = []
+        await binary_sensor.async_setup_entry(self.hass, self.entry, sensors.extend)
+        diagnostics = {
+            item.translation_key for item in sensors
+            if item.entity_category == EntityCategory.DIAGNOSTIC
+        }
+        self.assertEqual(diagnostics, set(outputs))
+
+    async def test_other_encrypted_models_have_no_switches(self):
+        self.entry.data.update(name="AC18012345678", type="AC180")
+        self.assertEqual(await self.output_switches(), {})
+
+    @patch.object(switch, "async_write_verified", new_callable=AsyncMock)
+    async def test_output_commands_are_serialized_and_verified(self, write):
+        async def verify(hass, config, station, field, state):
+            self.assertTrue(self.lock.locked())
+            self.assertIsInstance(state, bool)
+            self.assertEqual(field, entity.translation_key)
+
+        write.side_effect = verify
+        for entity in (await self.output_switches()).values():
+            await entity.async_turn_on()
+            self.assertIs(entity.is_on, True)
+            await entity.async_turn_off()
+            self.assertIs(entity.is_on, False)
+        self.assertEqual(write.await_count, 4)
+
+    @patch.object(switch, "async_write_verified", new_callable=AsyncMock)
+    async def test_failed_output_write_preserves_confirmed_state(self, write):
+        field = FieldName.CTRL_AC.value
+        entity = (await self.output_switches())[field]
+        self.coordinator.data = {field: True}
+        entity._handle_coordinator_update()
+        write.side_effect = HomeAssistantError("Readback failed")
+        with self.assertRaises(HomeAssistantError):
+            await entity.async_turn_off()
+        self.assertIs(entity.is_on, True)
         self.assertFalse(self.lock.locked())

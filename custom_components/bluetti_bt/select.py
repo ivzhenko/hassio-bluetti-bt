@@ -5,10 +5,8 @@ import asyncio
 import logging
 import async_timeout
 from bleak import BleakScanner
-from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
-from homeassistant.components import bluetooth
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -22,13 +20,13 @@ from homeassistant.helpers.update_coordinator import (
 from bluetti_bt_lib import (
     BluettiDevice,
     DeviceWriter,
-    DeviceWriterConfig,
     FieldName,
     build_device,
 )
 from bluetti_bt_lib.devices.ac180p import AC180P
 from bluetti_bt_lib.fields import SelectField
 
+from .encrypted_write import async_write_verified
 from .types import FullDeviceConfig, get_category
 from . import device_info as dev_info, get_unique_id
 from .const import DATA_COORDINATOR, DATA_LOCK, DOMAIN
@@ -221,39 +219,10 @@ class BluettiSelect(CoordinatorEntity, SelectEntity):
         # Serialize the entire connection with polling. DeviceWriter owns its
         # own internal lock, so it must not acquire this same lock again.
         async with self._lock:
-            device = bluetooth.async_ble_device_from_address(
-                self.hass, self._address, connectable=True
+            await async_write_verified(
+                self.hass, self.coordinator.config, self._bluetti_device,
+                self._field.name, option,
             )
-            if device is None:
-                raise HomeAssistantError("AC180P is not reachable over Bluetooth")
-
-            try:
-                # HA selects its BLE backend at connect time. DeviceWriter
-                # needs the connected client's address during construction.
-                client = await establish_connection(
-                    BleakClientWithServiceCache,
-                    device,
-                    device.name or self.coordinator.config.name,
-                    max_attempts=self.coordinator.config.max_retries,
-                )
-                try:
-                    if not client.is_connected:
-                        raise BleakError("AC180P disconnected before write")
-                    writer = DeviceWriter(
-                        client,
-                        self._bluetti_device,
-                        config=DeviceWriterConfig(use_encryption=True),
-                    )
-                    await writer.write(self._field.name, option)
-                finally:
-                    # The writer normally disconnects after verification.
-                    if client.is_connected:
-                        await client.disconnect()
-            except (BleakError, OSError, ValueError, RuntimeError) as err:
-                raise HomeAssistantError(
-                    f"Could not verify AC180P charging mode {option}: {err}"
-                ) from err
-
             self._attr_current_option = option
             self._set_available()
 

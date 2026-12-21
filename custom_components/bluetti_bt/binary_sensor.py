@@ -11,6 +11,8 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
 )
 from bluetti_bt_lib import build_device
+from bluetti_bt_lib.devices.ac180p import AC180P
+from homeassistant.const import EntityCategory
 
 from .types import FullDeviceConfig
 from . import device_info as dev_info, get_unique_id
@@ -48,6 +50,11 @@ async def async_setup_entry(
         bool_fields = bool_fields + bluetti_device.get_switch_fields()
 
     for field in bool_fields:
+        is_output = (
+            config.use_encryption
+            and isinstance(bluetti_device, AC180P)
+            and field.name in AC180P.OUTPUT_REGISTERS
+        )
         sensors_to_add.append(
             BluettiBinarySensor(
                 coordinator,
@@ -55,6 +62,7 @@ async def async_setup_entry(
                 field.address,
                 field.name,
                 logger=logger,
+                category=EntityCategory.DIAGNOSTIC if is_output else None,
             )
         )
 
@@ -71,6 +79,7 @@ class BluettiBinarySensor(CoordinatorEntity, BinarySensorEntity):
         address: int,
         response_key: str,
         logger: logging.Logger = logging.getLogger(),
+        category: EntityCategory | None = None,
     ):
         """Init binary entity."""
         super().__init__(coordinator)
@@ -82,6 +91,7 @@ class BluettiBinarySensor(CoordinatorEntity, BinarySensorEntity):
         self._response_key = response_key
         self._unavailable_counter = 5
 
+        self._attr_entity_category = category
         self._attr_has_entity_name = True
         self._attr_device_info = device_info
         self._attr_translation_key = response_key

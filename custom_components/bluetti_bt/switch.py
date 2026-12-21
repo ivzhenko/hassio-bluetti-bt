@@ -24,6 +24,9 @@ from bluetti_bt_lib import (
     FieldName,
 )
 
+from bluetti_bt_lib.devices.ac180p import AC180P
+
+from .encrypted_write import async_write_verified
 from .types import FullDeviceConfig, get_category
 from . import device_info as dev_info, get_unique_id
 from .const import DATA_COORDINATOR, DATA_LOCK, DOMAIN
@@ -37,6 +40,8 @@ async def async_setup_entry(
     """Setup switch entities."""
 
     config = FullDeviceConfig.from_dict(entry.data)
+    if config is None:
+        return
     coordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
     lock = hass.data[DOMAIN][entry.entry_id][DATA_LOCK]
 
@@ -44,11 +49,7 @@ async def async_setup_entry(
         f"{__name__}.{mac_loggable(config.address).replace(':', '_')}"
     )
 
-    if config.use_encryption is True:
-        logger.info("Controls are disabled on encrypted devices")
-        return None
-
-    if config is None or not isinstance(coordinator, PollingCoordinator):
+    if not isinstance(coordinator, PollingCoordinator):
         logger.error("No coordinator found")
         return None
 
@@ -59,10 +60,18 @@ async def async_setup_entry(
     # Add switches
     bluetti_device = build_device(config.name)
 
+    if bluetti_device is None:
+        return
+
     switches_to_add = []
     switch_fields = bluetti_device.get_switch_fields()
     for field in switch_fields:
-        category = get_category(FieldName(field.name))
+        if config.use_encryption and not (
+            isinstance(bluetti_device, AC180P)
+            and field.name in AC180P.OUTPUT_REGISTERS
+        ):
+            continue
+        category = None if config.use_encryption else get_category(FieldName(field.name))
 
         switches_to_add.append(
             BluettiSwitch(
@@ -176,9 +185,8 @@ class BluettiSwitch(CoordinatorEntity, SwitchEntity):
             self._set_unavailable("Invalid data type")
             return
 
+        self._attr_is_on = response_data
         self._set_available()
-        self._attr_is_on = response_data is True
-        self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs):
         """Turn the entity on."""
@@ -196,6 +204,16 @@ class BluettiSwitch(CoordinatorEntity, SwitchEntity):
 
     async def write_to_device(self, state: bool):
         """Write to device."""
+
+        if self.coordinator.config.use_encryption:
+            async with self._lock:
+                await async_write_verified(
+                    self.hass, self.coordinator.config, self._bluetti_device,
+                    self._field.name, state,
+                )
+                self._attr_is_on = state
+                self._set_available()
+            return
 
         try:
             device = await BleakScanner.find_device_by_address(self._address, timeout=5)
