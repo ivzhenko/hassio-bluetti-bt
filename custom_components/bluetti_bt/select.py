@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import async_timeout
-from bleak import BleakClient, BleakScanner
+from bleak import BleakScanner
 from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 from homeassistant.components import bluetooth
@@ -227,12 +227,27 @@ class BluettiSelect(CoordinatorEntity, SelectEntity):
                 raise HomeAssistantError("AC180P is not reachable over Bluetooth")
 
             try:
-                writer = DeviceWriter(
-                    BleakClient(device),
-                    self._bluetti_device,
-                    config=DeviceWriterConfig(use_encryption=True),
+                # HA selects its BLE backend at connect time. DeviceWriter
+                # needs the connected client's address during construction.
+                client = await establish_connection(
+                    BleakClientWithServiceCache,
+                    device,
+                    device.name or self.coordinator.config.name,
+                    max_attempts=self.coordinator.config.max_retries,
                 )
-                await writer.write(self._field.name, option)
+                try:
+                    if not client.is_connected:
+                        raise BleakError("AC180P disconnected before write")
+                    writer = DeviceWriter(
+                        client,
+                        self._bluetti_device,
+                        config=DeviceWriterConfig(use_encryption=True),
+                    )
+                    await writer.write(self._field.name, option)
+                finally:
+                    # The writer normally disconnects after verification.
+                    if client.is_connected:
+                        await client.disconnect()
             except (BleakError, OSError, ValueError, RuntimeError) as err:
                 raise HomeAssistantError(
                     f"Could not verify AC180P charging mode {option}: {err}"
