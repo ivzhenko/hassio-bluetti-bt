@@ -1,2 +1,6 @@
 homeassistant
 bluetti-bt-lib @ https://github.com/ivzhenko/bluetti-bt-lib/archive/9818e21115d44055e388c1ea4173d03a268ac667.zip
+
+# HA Bluetooth imports the USB component during test discovery.
+aiousbwatcher==1.1.2
+serialx==1.15.1
