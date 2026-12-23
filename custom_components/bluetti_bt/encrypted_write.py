@@ -8,7 +8,14 @@ from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
+from .coordinator import PollingCoordinator
 from .types import FullDeviceConfig
+
+
+def require_connection(coordinator: PollingCoordinator) -> None:
+    """Reject stale actions before and after waiting for the polling lock."""
+    if coordinator.awaiting_reconnect or not coordinator.data:
+        raise HomeAssistantError("Bluetti is offline. Wait for a fresh reading.")
 
 
 async def async_write_verified(

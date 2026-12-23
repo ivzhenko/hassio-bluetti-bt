@@ -26,7 +26,7 @@ from bluetti_bt_lib import (
 
 from bluetti_bt_lib.devices.ac180p import AC180P
 
-from .encrypted_write import async_write_verified
+from .encrypted_write import async_write_verified, require_connection
 from .types import FullDeviceConfig, get_category
 from . import device_info as dev_info, get_unique_id
 from .const import DATA_COORDINATOR, DATA_LOCK, DOMAIN
@@ -153,6 +153,11 @@ class BluettiSwitch(CoordinatorEntity, SwitchEntity):
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
 
+        if self.coordinator.awaiting_reconnect:
+            self._attr_available = False
+            self._set_unavailable("Waiting for station after shutdown")
+            return
+
         if self.coordinator.data is None:
             self._logger.debug(
                 "Data from coordinator is None",
@@ -206,7 +211,9 @@ class BluettiSwitch(CoordinatorEntity, SwitchEntity):
         """Write to device."""
 
         if self.coordinator.config.use_encryption:
+            require_connection(self.coordinator)
             async with self._lock:
+                require_connection(self.coordinator)
                 await async_write_verified(
                     self.hass, self.coordinator.config, self._bluetti_device,
                     self._field.name, state,

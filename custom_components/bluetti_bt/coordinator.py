@@ -33,6 +33,7 @@ class PollingCoordinator(DataUpdateCoordinator):
         )
 
         self.config = config
+        self._awaiting_reconnect = False
         self.reader = None
 
         # Create client
@@ -53,6 +54,16 @@ class PollingCoordinator(DataUpdateCoordinator):
             ),
             lock,
         )
+
+    @property
+    def awaiting_reconnect(self) -> bool:
+        """True after shutdown until the station returns real data."""
+        return self._awaiting_reconnect
+
+    def invalidate_after_shutdown(self) -> None:
+        """Discard stale readings while keeping periodic discovery active."""
+        self._awaiting_reconnect = True
+        self.async_set_updated_data(None)
 
     async def _async_update_data(self):
         """Fetch data from API endpoint.
@@ -80,4 +91,7 @@ class PollingCoordinator(DataUpdateCoordinator):
             self.last_update_success = False
             return None
 
-        return await self.reader.read()
+        readings = await self.reader.read()
+        if readings:
+            self._awaiting_reconnect = False
+        return readings

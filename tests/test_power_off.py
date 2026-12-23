@@ -3,7 +3,7 @@
 import asyncio
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from bluetti_bt_lib import FieldName
 from homeassistant import components
@@ -11,13 +11,19 @@ from homeassistant.exceptions import HomeAssistantError
 
 with patch.object(components, "bluetooth", create=True):
     from custom_components.bluetti_bt import button
-    from custom_components.bluetti_bt.const import DATA_LOCK, DOMAIN
+    from custom_components.bluetti_bt.const import DATA_COORDINATOR, DATA_LOCK, DOMAIN
 
 
 class TestPowerOff(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.lock = asyncio.Lock()
-        self.hass = SimpleNamespace(data={DOMAIN: {"test": {DATA_LOCK: self.lock}}})
+        self.coordinator = object.__new__(button.PollingCoordinator)
+        self.coordinator._awaiting_reconnect = False
+        self.coordinator.data = {"battery_soc": 62}
+        self.coordinator.async_set_updated_data = Mock()
+        self.hass = SimpleNamespace(data={DOMAIN: {"test": {
+            DATA_LOCK: self.lock, DATA_COORDINATOR: self.coordinator,
+        }}})
         self.entry = SimpleNamespace(
             entry_id="test", title="Bluetti",
             data={
@@ -82,3 +88,23 @@ class TestPowerOff(unittest.IsolatedAsyncioTestCase):
             entities = []
             await button.async_setup_entry(self.hass, self.entry, entities.extend)
             self.assertEqual(entities, [])
+
+    async def test_shutdown_invalidates_immediately_and_recovers_on_read(self):
+        self.assertTrue(self.entity.available)
+        await self.entity.async_press()
+        self.coordinator.async_set_updated_data.assert_not_called()
+        self.clock.return_value = button.MIN_CONFIRM_SECONDS
+        await self.entity.async_press()
+        self.coordinator.async_set_updated_data.assert_called_once_with(None)
+        self.assertFalse(self.entity.available)
+        self.coordinator.data = None
+        self.coordinator.config = SimpleNamespace(address="00:11:22:33:44:55")
+        self.coordinator.hass = self.hass
+        self.coordinator.reader = AsyncMock()
+        self.coordinator.reader.read.side_effect = [None, {"battery_soc": 63}]
+        with patch.object(components, "bluetooth", create=True):
+            with patch("custom_components.bluetti_bt.coordinator.bluetooth") as discovery:
+                discovery.async_address_present.return_value = True
+                for expected in (False, True):
+                    self.coordinator.data = await self.coordinator._async_update_data()
+                    self.assertEqual(self.entity.available, expected)

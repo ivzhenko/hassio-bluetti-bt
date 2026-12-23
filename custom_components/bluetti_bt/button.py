@@ -14,8 +14,11 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
 from . import device_info
-from .const import DATA_LOCK, DOMAIN
+from .coordinator import PollingCoordinator
+from .const import DATA_COORDINATOR, DATA_LOCK, DOMAIN
 from .encrypted_write import async_write_verified
 from .types import FullDeviceConfig
 
@@ -34,11 +37,13 @@ async def async_setup_entry(
     if not isinstance(station, AC180P):
         return
 
-    lock = hass.data[DOMAIN][entry.entry_id][DATA_LOCK]
-    async_add_entities([PowerOffButton(entry, config, station, lock)])
+    data = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities([
+        PowerOffButton(entry, config, station, data[DATA_LOCK], data[DATA_COORDINATOR])
+    ])
 
 
-class PowerOffButton(ButtonEntity):
+class PowerOffButton(CoordinatorEntity, ButtonEntity):
     """Require a separate confirmation; never queue shutdown behind a poll."""
 
     _attr_has_entity_name = True
@@ -48,8 +53,9 @@ class PowerOffButton(ButtonEntity):
 
     def __init__(
         self, entry: ConfigEntry, config: FullDeviceConfig, station: AC180P,
-        lock: asyncio.Lock,
+        lock: asyncio.Lock, coordinator: PollingCoordinator,
     ) -> None:
+        super().__init__(coordinator)
         self._config = config
         self._station = station
         self._lock = lock
@@ -59,6 +65,16 @@ class PowerOffButton(ButtonEntity):
         self._armed_at: float | None = None
         self._expiry: asyncio.TimerHandle | None = None
         self._sending = False
+
+    @property
+    def available(self) -> bool:
+        return not self.coordinator.awaiting_reconnect and bool(self.coordinator.data)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        if not self.available:
+            self._disarm()
+        super()._handle_coordinator_update()
 
     @callback
     def _disarm(self) -> None:
@@ -74,7 +90,7 @@ class PowerOffButton(ButtonEntity):
 
     async def async_press(self) -> None:
         """The first press only opens a short confirmation window."""
-        if self._sending:
+        if not self.available or self._sending:
             return
         now = monotonic()
         if self._armed_at is None or now - self._armed_at >= CONFIRM_WINDOW_SECONDS:
@@ -103,6 +119,9 @@ class PowerOffButton(ButtonEntity):
         self._sending = True
         try:
             async with self._lock:
+                # A station can disconnect before acknowledging the command.
+                # Invalidate inside the lock so queued writes cannot slip in.
+                self.coordinator.invalidate_after_shutdown()
                 await async_write_verified(
                     self.hass, self._config, self._station,
                     FieldName.CTRL_POWER_OFF.value, True,

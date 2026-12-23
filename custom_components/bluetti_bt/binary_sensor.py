@@ -128,6 +128,11 @@ class BluettiBinarySensor(CoordinatorEntity, BinarySensorEntity):
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
 
+        if self.coordinator.awaiting_reconnect:
+            self._attr_available = False
+            self._set_unavailable("Waiting for station after shutdown")
+            return
+
         if self.coordinator.data is None:
             self._logger.debug(
                 "Data from coordinator is None",

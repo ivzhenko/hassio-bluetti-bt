@@ -23,6 +23,7 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.lock = asyncio.Lock()
         self.coordinator = Mock(spec=PollingCoordinator)
+        self.coordinator.awaiting_reconnect = False
         self.coordinator.config = SimpleNamespace(
             name="AC180P", max_retries=3, address="00:11:22:33:44:55", use_encryption=True
         )
@@ -193,3 +194,24 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
             await entity.async_turn_off()
         self.assertIs(entity.is_on, True)
         self.assertFalse(self.lock.locked())
+
+    async def test_shutdown_blocks_control_until_fresh_readings(self):
+        outputs = await self.output_switches()
+        ac = outputs[FieldName.CTRL_AC.value]
+        self.coordinator.data[FieldName.CTRL_AC.value] = True
+        ac._handle_coordinator_update()
+        self.assertTrue(ac.available)
+        self.coordinator.awaiting_reconnect = True
+        self.coordinator.data = None
+        for entity in (ac, self.entity):
+            entity._handle_coordinator_update()
+            self.assertFalse(entity.available)
+        with self.assertRaises(HomeAssistantError):
+            await ac.async_turn_off()
+        with self.assertRaises(HomeAssistantError):
+            await self.entity.async_select_option("STANDARD")
+
+    async def test_brief_poll_failure_retains_previous_display(self):
+        self.coordinator.data = None
+        self.entity._handle_coordinator_update()
+        self.assertTrue(self.entity.available)
