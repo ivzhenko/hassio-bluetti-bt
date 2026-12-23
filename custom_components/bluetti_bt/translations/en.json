@@ -254,6 +254,9 @@
       "sm_p3_voltage": {
         "name": "Smartmeter Phase 3 Voltage"
       },
+      "time_to_full": {
+        "name": "Time to full (station)"
+      },
       "time_remaining": {
         "name": "Time Remaining"
       },

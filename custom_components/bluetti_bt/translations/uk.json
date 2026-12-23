@@ -1,0 +1,12 @@
+{
+  "entity": {
+    "sensor": {
+      "time_to_full": {
+        "name": "До 100% (станція)"
+      },
+      "time_remaining": {
+        "name": "Час роботи від батареї"
+      }
+    }
+  }
+}

@@ -5,10 +5,10 @@ from enum import Enum
 import logging
 from decimal import Decimal
 from typing import List
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.const import EntityCategory
+from homeassistant.const import EntityCategory, UnitOfTime
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -56,6 +56,12 @@ async def async_setup_entry(
         field_name = FieldName(field.name)
 
         if field_name in [FieldName.PACK_CELL_VOLTAGES, FieldName.PACK_SELECTED]:
+            continue
+
+        if isinstance(bluetti_device, AC180P) and field_name in (
+            FieldName.TIME_TO_FULL, FieldName.TIME_REMAINING
+        ):
+            sensors_to_add.append(StationEstimate(coordinator, device_info, field_name))
             continue
 
         unit = get_unit(field_name)
@@ -316,3 +322,43 @@ class BluettiSensor(CoordinatorEntity, SensorEntity):
             # Numeric
             self._attr_native_value = response_data
         self.async_write_ha_state()
+
+
+class StationEstimate(CoordinatorEntity, SensorEntity):
+    """A station-reported duration. An inactive direction has no estimate."""
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfTime.HOURS
+    _attr_suggested_display_precision = 2
+    _attr_icon = "mdi:timer-outline"
+    MINUTES_PER_HOUR = 60
+
+    def __init__(
+        self, coordinator: PollingCoordinator, info: DeviceInfo, field: FieldName
+    ) -> None:
+        super().__init__(coordinator)
+        self._field = field
+        self._attr_device_info = info
+        self._attr_translation_key = field.value
+        self._attr_unique_id = get_unique_id(f"{info.name} {field.value}")
+
+    @property
+    def available(self) -> bool:
+        return (
+            not self.coordinator.awaiting_reconnect
+            and isinstance(self.coordinator.data, dict)
+            and self._field.value in self.coordinator.data
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        if not self.available:
+            return None
+        value = self.coordinator.data[self._field.value]
+        if value is None:
+            return None
+        if self._field == FieldName.TIME_TO_FULL:
+            value /= self.MINUTES_PER_HOUR
+        return round(value, self._attr_suggested_display_precision)

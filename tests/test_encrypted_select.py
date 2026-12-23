@@ -215,3 +215,27 @@ class TestEncryptedSelect(unittest.IsolatedAsyncioTestCase):
         self.coordinator.data = None
         self.entity._handle_coordinator_update()
         self.assertTrue(self.entity.available)
+
+    async def test_station_estimates_change_direction_and_clear(self):
+        entities = []
+        await sensor.async_setup_entry(self.hass, self.entry, entities.extend)
+        estimates = {
+            entity.translation_key: entity
+            for entity in entities if isinstance(entity, sensor.StationEstimate)
+        }
+        full = estimates[FieldName.TIME_TO_FULL.value]
+        empty = estimates[FieldName.TIME_REMAINING.value]
+        self.assertEqual(full.native_unit_of_measurement, "h")
+        self.assertEqual(empty.native_unit_of_measurement, "h")
+        station = sensor.build_device(self.entry.data["name"])
+        for snapshot, expected in (
+            ((80, 2, 565, 565), (None, 9.42)),
+            ((89, 1, 50, 50), (0.83, None)),
+            ((100, 0, 8659, 8659), (None, None)),
+        ):
+            body = b"".join(word.to_bytes(2, "big") for word in snapshot)
+            self.coordinator.data = station.parse(102, body)
+            self.assertEqual((full.native_value, empty.native_value), expected)
+        self.coordinator.awaiting_reconnect = True
+        self.assertFalse(full.available)
+        self.assertFalse(empty.available)
